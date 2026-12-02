@@ -1,0 +1,31 @@
+name: Build AML Plugin
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-ndk@v3
+        with:
+          ndk-version: r25c
+
+      - name: Build with ndk-build
+        run: |
+          "$ANDROID_NDK_HOME/ndk-build" -C jni NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk -j$(nproc)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gangdefense-armeabi-v7a
+          path: libs/armeabi-v7a/*.so
+          
