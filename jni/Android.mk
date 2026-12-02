@@ -1,14 +1,9 @@
 LOCAL_PATH := $(call my-dir)
-
 include $(CLEAR_VARS)
-LOCAL_MODULE := gangdefense
-
-# Garanta que mod/amlmod.h, mod/logger.h e mod/config.h estejam em jni/include/mod/
-LOCAL_C_INCLUDES := $(LOCAL_PATH) $(LOCAL_PATH)/include
-
-LOCAL_SRC_FILES := main.cpp
-
-LOCAL_LDLIBS := -llog -landroid
-LOCAL_CFLAGS := -O2
-
+LOCAL_MODULE    := GangDefense
+LOCAL_SRC_FILES := main.cpp $(subst $(LOCAL_PATH)/,,$(wildcard $(LOCAL_PATH)/mod/*.cpp))
+LOCAL_C_INCLUDES += $(LOCAL_PATH)
+LOCAL_CPPFLAGS  += -std=c++17 -O2 -DNDEBUG -DAML32 -fno-exceptions -fno-rtti
+LOCAL_CFLAGS    += -mfloat-abi=softfp
+LOCAL_LDLIBS    += -llog
 include $(BUILD_SHARED_LIBRARY)
