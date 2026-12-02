@@ -1,31 +1,20 @@
-name: Build AML Plugin
-
-on:
-  push:
-    branches: [ "**" ]
-  pull_request:
-  workflow_dispatch:
-
+name: Build
+on: [workflow_dispatch, push]
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Android NDK
-        uses: android-actions/setup-ndk@v3
-        with:
-          ndk-version: r25c
-
-      - name: Build with ndk-build
+      - uses: actions/checkout@v4
+      - name: Pegar headers do AML
         run: |
-          "$ANDROID_NDK_HOME/ndk-build" -C jni NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk -j$(nproc)
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader aml_src
+          H=$(find aml_src -name amlmod.h | head -n 1)
+          test -n "$H"
+          cp -r "$(dirname "$H")" jni/mod
+      - name: Compilar
+        run: $ANDROID_NDK_LATEST_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+      - uses: actions/upload-artifact@v4
         with:
-          name: gangdefense-armeabi-v7a
+          name: GangDefense
           path: libs/armeabi-v7a/*.so
           
