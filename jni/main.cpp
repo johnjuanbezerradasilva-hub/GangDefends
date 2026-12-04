@@ -2,226 +2,226 @@
 #include <mod/logger.h>
 #include <mod/config.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <math.h>
 
 MYMODCFG(local.gangdefense, GangDefense, 1.0, user)
 
-// ===================== AJUSTES (edite aqui) =====================
-// COMO FUNCIONA: atacou um membro de qualquer gangue (Grove, Ballas, Vagos, etc.),
-// todos os membros da mesma gangue por perto vao atacar o agressor (seja CJ ou NPC).
-#define DEFEND_RADIUS     45.0f   // Distancia maxima para os aliados reagirem
-#define REACT_COOLDOWN_MS 3000    // Tempo minimo entre novas ordens para o mesmo aliado
-#define IGNORE_SAME_GANG  1       // 1 = ignora fogo amigo da mesma gangue, 0 = reage tambem
-#define SHOW_HELP_MSG     0       // 1 = mostra aviso na tela quando a gangue reagir
-// ================================================================
+#define DEFEND_RADIUS     45.0f
+#define CAR_SEARCH_RADIUS 45.0f
+#define ENGAGE_DIST       16.0f
+#define REACT_COOLDOWN_MS 3500
+#define IGNORE_SAME_GANG  1
+#define MAX_PURSUERS      6
 
-#define PED_TYPE_GANG1                 7
-#define PED_TYPE_GANG10                16
-#define PED_STRUCT_SIZE                0x7CC
-#define TASK_COMPLEX_KILL_PED_ON_FOOT  1000
-#define MAX_TRACKED                    32
-
-typedef uint8_t (*IsAlive_t)(void* ped);
-typedef int     (*GetPedRef_t)(void* ped);
-typedef void*   (*FindActiveTask_t)(void* taskMgr, int type);
-typedef void    (*Help_t)(const char*, uint16_t*, bool, bool, bool, unsigned);
+struct CVector { float x, y, z; };
+typedef uint8_t (*Bool1_t)(void*);
+typedef int     (*GetRef_t)(void*);
+typedef void*   (*GetEnt_t)(int);
 typedef void*   (*TaskNew_t)(unsigned);
-typedef void*   (*KillPedCtor_t)(void* self, void* target, int timeMs, uint32_t pedFlags, uint32_t delay, uint32_t chance, int a6);
-typedef void    (*AddTask_t)(void* intelligence, void* task, bool);
+typedef void*   (*KillPed_t)(void*, void*, int, uint32_t, uint32_t, uint32_t, int);
+typedef void*   (*EnterDrv_t)(void*, void*);
+typedef void*   (*LeaveCar_t)(void*, void*, int, int, bool, bool);
+typedef void*   (*DrivePt_t)(void*, void*, const CVector*, float, int, int, float, int);
+typedef void    (*AddTask_t)(void*, void*, bool);
+typedef void    (*SetTask_t)(void*, void*, int, bool);
 
-static IsAlive_t        IsAlive = nullptr;
-static GetPedRef_t      GetPedRef = nullptr;
-static FindActiveTask_t FindActiveTaskByType = nullptr;
-static Help_t           SetHelpMessage = nullptr;
-static TaskNew_t        TaskNew = nullptr;
-static KillPedCtor_t    KillPedOnFootCtor = nullptr;
-static AddTask_t        AddTaskPrimaryMaybeInGroup = nullptr;
-static uint32_t*        g_timeMs = nullptr;
-static uint8_t**        g_pedPool = nullptr;
+static Bool1_t IsAlive; static GetRef_t GetPedRef, GetVehRef; static GetEnt_t GetPedH, GetVehH;
+static TaskNew_t TaskNew; static KillPed_t KillPedC; static EnterDrv_t EnterDrvC;
+static LeaveCar_t LeaveCarC; static DrivePt_t DrivePtC;
+static AddTask_t AddTask; static SetTask_t SetTask;
+static uint32_t *g_timeMs = nullptr, g_vtAuto = 0;
+static uint8_t **g_pedPool = nullptr, **g_vehPool = nullptr;
 
-struct CooldownEntry {
-    int handle;
-    uint32_t ms;
-};
-static CooldownEntry g_cd[MAX_TRACKED];
+static void* g_lastPlayer = nullptr;
+static uint32_t g_lastScan = 0, g_prevT = 0;
 
-static void Say(const char* txt)
-{
-#if SHOW_HELP_MSG
-    if(!SetHelpMessage) return;
-    uint16_t wide[96];
-    int i = 0;
-    for(; txt[i] && i < 95; ++i) wide[i] = (uint16_t)(uint8_t)txt[i];
-    wide[i] = 0;
-    SetHelpMessage("GDEF", wide, true, false, false, 2500);
-#else
-    (void)txt;
-#endif
+struct Pursuer { int allyRef, targetRef, carRef; uint32_t orderMs, endMs; bool dismounted; };
+static Pursuer g_purs[MAX_PURSUERS];
+
+static void GetPos(void* e, CVector* o) {
+    uint8_t* m = *(uint8_t**)((uint8_t*)e + 0x14);
+    const float* p = m ? (const float*)(m + 0x30) : (const float*)((uint8_t*)e + 4);
+    o->x = p[0]; o->y = p[1]; o->z = p[2];
+}
+static inline int PedType(void* p) { return *(int*)((uint8_t*)p + 0x59C); }
+static inline bool IsGang(int pt) { return pt >= 7 && pt <= 16; }
+static inline void* Drv(uint8_t* v) { return *(void**)(v + 0x464); }
+static inline uint8_t* Veh(void* p) { return *(uint8_t**)((uint8_t*)p + 0x590); }
+static inline uint8_t* Intel(void* p) { return *(uint8_t**)((uint8_t*)p + 0x440); }
+static void GivePrimary(void* p, void* t) { uint8_t* in = Intel(p); if(in && t) SetTask(in + 4, t, 3, false); }
+
+static bool IsPoolPtr(void* ptr, uint8_t** poolPtr, size_t stride, int maxSz) {
+    if(!ptr || !poolPtr || !*poolPtr) return false;
+    uint8_t *pp = *poolPtr, *obj = *(uint8_t**)pp, *flg = *(uint8_t**)(pp + 4); int sz = *(int*)(pp + 8);
+    if(!obj || !flg || sz <= 0) return false; if(sz > maxSz) sz = maxSz;
+    uintptr_t p = (uintptr_t)ptr, b = (uintptr_t)obj;
+    if(p < b || p >= b + (uintptr_t)sz * stride || (p - b) % stride != 0) return false;
+    return !(flg[(p - b) / stride] & 0x80);
 }
 
-static inline int PedTypeOf(void* ped)
-{
-    return *(int*)((uint8_t*)ped + 0x59C); // confirmado em CPed::IsPlayer (v2.00)
-}
-
-static inline bool IsGangType(int pedType)
-{
-    return pedType >= PED_TYPE_GANG1 && pedType <= PED_TYPE_GANG10;
-}
-
-static void GetPos(void* ent, float* out)
-{
-    uint8_t* e = (uint8_t*)ent;
-    uint8_t* m = *(uint8_t**)(e + 0x14);
-    const float* p = m ? (const float*)(m + 0x30) : (const float*)(e + 4);
-    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
-}
-
-static bool IsValidPoolPed(void* ptr)
-{
-    if(!ptr || !g_pedPool || !*g_pedPool) return false;
-    uint8_t* pool    = *g_pedPool;
-    uint8_t* objects = *(uint8_t**)(pool + 0);
-    uint8_t* flags   = *(uint8_t**)(pool + 4);
-    int size         = *(int*)(pool + 8);
-    if(!objects || !flags || size <= 0) return false;
-    if(size > 140) size = 140;
-
-    uintptr_t p = (uintptr_t)ptr;
-    uintptr_t base = (uintptr_t)objects;
-    uintptr_t end  = base + (uintptr_t)size * PED_STRUCT_SIZE;
-    if(p < base || p >= end) return false;
-    if((p - base) % PED_STRUCT_SIZE != 0) return false;
-
-    int idx = (int)((p - base) / PED_STRUCT_SIZE);
-    if(flags[idx] & 0x80) return false;
-    return true;
-}
-
-static CooldownEntry* FindCooldown(int handle)
-{
-    CooldownEntry* oldest = &g_cd[0];
-    for(int i = 0; i < MAX_TRACKED; ++i)
-    {
-        if(g_cd[i].handle == handle) return &g_cd[i];
-        if(g_cd[i].handle == 0) { g_cd[i].handle = handle; g_cd[i].ms = 0; return &g_cd[i]; }
-        if(g_cd[i].ms < oldest->ms) oldest = &g_cd[i];
+static uint8_t* FindCarToSteal(const CVector& pos, void* exclCar) {
+    uint8_t* vp = g_vehPool ? *g_vehPool : nullptr; if(!vp) return nullptr;
+    uint8_t *obj = *(uint8_t**)vp, *flg = *(uint8_t**)(vp + 4); int sz = *(int*)(vp + 8);
+    if(!obj || !flg || sz <= 0) return nullptr; if(sz > 110) sz = 110;
+    uint8_t* best = nullptr; float bd2 = CAR_SEARCH_RADIUS * CAR_SEARCH_RADIUS;
+    for(int i = 0; i < sz; ++i) {
+        if(flg[i] & 0x80) continue;
+        uint8_t* v = obj + (size_t)i * 0xA2C;
+        if(v == exclCar || *(uint32_t*)v != g_vtAuto) continue;
+        void* d = Drv(v);
+        if(d && (d == g_lastPlayer || IsGang(PedType(d)))) continue;
+        CVector q; GetPos(v, &q);
+        float dx = q.x-pos.x, dy = q.y-pos.y, dz = q.z-pos.z, d2 = dx*dx+dy*dy+dz*dz;
+        if(d2 < bd2) { bd2 = d2; best = v; }
     }
-    oldest->handle = handle;
-    oldest->ms = 0;
-    return oldest;
+    return best;
 }
 
-static bool AlreadyAttacking(uint8_t* ped, void* target)
-{
-    uint8_t* intel = *(uint8_t**)(ped + 0x440);
-    if(!intel) return false;
-    void* taskMgr = intel + 4;
-    uint8_t* task = (uint8_t*)FindActiveTaskByType(taskMgr, TASK_COMPLEX_KILL_PED_ON_FOOT);
-    if(task && *(void**)(task + 0x10) == target) return true;
-    return false;
+static void RegisterPursuer(int aRef, int tRef, int cRef, uint32_t now) {
+    for(int i = 0; i < MAX_PURSUERS; ++i) if(g_purs[i].allyRef == aRef) {
+        if(now - g_purs[i].orderMs < REACT_COOLDOWN_MS) return;
+        g_purs[i] = {aRef, tRef, cRef, now, now + 35000, false}; return;
+    }
+    for(int i = 0; i < MAX_PURSUERS; ++i) if(!g_purs[i].allyRef) {
+        g_purs[i] = {aRef, tRef, cRef, now, now + 35000, false}; return;
+    }
 }
 
-static void OrderKillPed(void* ally, void* target)
-{
-    void* intel = *(void**)((uint8_t*)ally + 0x440);
-    if(!intel) return;
-    void* t = TaskNew(0x90);
-    if(!t) return;
-    KillPedOnFootCtor(t, target, -1, 0, 0, 0, 1);
-    AddTaskPrimaryMaybeInGroup(intel, t, false);
-}
-
-DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* damageResponse, bool speak)
-{
-    ComputeDamageResponse(self, victim, damageResponse, speak);
-
-    if(!self || !IsValidPoolPed(victim) || !IsAlive(victim)) return;
-
-    int victimGang = PedTypeOf(victim);
-    if(!IsGangType(victimGang)) return;
-
-    // m_pDamager fica no offset 0x00 de CPedDamageResponseCalculator (confirmado na v2.00)
-    void* attacker = *(void**)self;
-    if(!attacker || attacker == victim) return;
-
-    // Se o dano veio de um ped valido, usa ele; se veio de veiculo, nao reage se nao achar ped
-    if(!IsValidPoolPed(attacker)) return;
-    if(!IsAlive(attacker)) return;
-
+static void AlertGang(void* victim, void* attacker, bool needCars, void* stolenCar) {
+    if(!g_pedPool || !*g_pedPool || !attacker || attacker == victim || !IsAlive(attacker)) return;
+    int vGang = PedType(victim);
+    if(!IsGang(vGang)) return;
 #if IGNORE_SAME_GANG
-    if(PedTypeOf(attacker) == victimGang) return;
+    if(PedType(attacker) == vGang) return;
 #endif
+    uint8_t *pp = *g_pedPool, *obj = *(uint8_t**)pp, *flg = *(uint8_t**)(pp + 4); int sz = *(int*)(pp + 8);
+    if(!obj || !flg || sz <= 0) return; if(sz > 140) sz = 140;
 
     uint32_t now = *g_timeMs;
-    float vPos[3];
-    GetPos(victim, vPos);
+    CVector vPos; GetPos(victim, &vPos);
+    int atkRef = GetPedRef(attacker), driversSent = 0;
 
-    uint8_t* pool    = *g_pedPool;
-    uint8_t* objects = *(uint8_t**)(pool + 0);
-    uint8_t* flags   = *(uint8_t**)(pool + 4);
-    int size         = *(int*)(pool + 8);
-    if(!objects || !flags || size <= 0) return;
-    if(size > 140) size = 140;
+    for(int i = 0; i < sz; ++i) {
+        if(flg[i] & 0x80) continue;
+        uint8_t* ally = obj + (size_t)i * 0x7CC;
+        if(ally == victim || ally == attacker || ally == g_lastPlayer || !IsAlive(ally)) continue;
+        if(PedType(ally) != vGang) continue;
 
-    int alerted = 0;
-    const float maxD2 = DEFEND_RADIUS * DEFEND_RADIUS;
+        CVector aPos; GetPos(ally, &aPos);
+        float dx = aPos.x-vPos.x, dy = aPos.y-vPos.y, dz = aPos.z-vPos.z;
+        if(dx*dx + dy*dy + dz*dz > DEFEND_RADIUS * DEFEND_RADIUS) continue;
 
-    for(int i = 0; i < size; ++i)
-    {
-        if(flags[i] & 0x80) continue;
-        uint8_t* ally = objects + (size_t)i * PED_STRUCT_SIZE;
-        if(ally == victim || ally == attacker) continue;
-        if(!IsAlive(ally)) continue;
-        if(PedTypeOf(ally) != victimGang) continue;
-
-        float aPos[3];
-        GetPos(ally, aPos);
-        float dx = aPos[0] - vPos[0];
-        float dy = aPos[1] - vPos[1];
-        float dz = aPos[2] - vPos[2];
-        if(dx * dx + dy * dy + dz * dz > maxD2) continue;
-
-        if(AlreadyAttacking(ally, attacker)) continue;
-
-        CooldownEntry* cd = FindCooldown(GetPedRef(ally));
-        if(cd->ms != 0 && (now - cd->ms) < REACT_COOLDOWN_MS) continue;
-
-        OrderKillPed(ally, attacker);
-        cd->ms = now;
-        ++alerted;
-    }
-
-    if(alerted > 0)
-    {
-        Say("A gangue inteira veio defender!");
+        if(needCars && !Veh(ally) && driversSent < 3) {
+            uint8_t* car = FindCarToSteal(aPos, stolenCar);
+            if(car) {
+                void* t = TaskNew(0x80);
+                if(t) {
+                    EnterDrvC(t, car);
+                    GivePrimary(ally, t);
+                    RegisterPursuer(GetPedRef(ally), atkRef, GetVehRef(car), now);
+                    ++driversSent;
+                    continue;
+                }
+            }
+        }
+        uint8_t* in = Intel(ally);
+        void* kt = TaskNew(0x90);
+        if(in && kt) { KillPedC(kt, attacker, -1, 0, 0, 0, 1); AddTask(in, kt, false); }
     }
 }
 
-extern "C" void OnModLoad()
+DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* dmgResp, bool speak)
 {
-    void* h = aml->GetLibHandle("libGTASA.so");
-    if(!h) return;
+    ComputeDamageResponse(self, victim, dmgResp, speak);
+    if(!self || !g_lastPlayer || !IsPoolPtr(victim, g_pedPool, 0x7CC, 140) || !IsAlive(victim)) return;
+    if(!IsGang(PedType(victim))) return;
 
-    IsAlive                    = (IsAlive_t)aml->GetSym(h, "_ZNK4CPed7IsAliveEv");
-    GetPedRef                  = (GetPedRef_t)aml->GetSym(h, "_ZN6CPools9GetPedRefEP4CPed");
-    FindActiveTaskByType       = (FindActiveTask_t)aml->GetSym(h, "_ZNK12CTaskManager20FindActiveTaskByTypeEi");
-    SetHelpMessage             = (Help_t)aml->GetSym(h, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
-    TaskNew                    = (TaskNew_t)aml->GetSym(h, "_ZN5CTasknwEj");
-    KillPedOnFootCtor          = (KillPedCtor_t)aml->GetSym(h, "_ZN25CTaskComplexKillPedOnFootC1EP4CPedijjji");
-    AddTaskPrimaryMaybeInGroup = (AddTask_t)aml->GetSym(h, "_ZN16CPedIntelligence26AddTaskPrimaryMaybeInGroupEP5CTaskb");
-    g_timeMs                   = (uint32_t*)aml->GetSym(h, "_ZN6CTimer22m_snTimeInMillisecondsE");
-    g_pedPool                  = (uint8_t**)aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
+    void* atk = *(void**)self;
+    if(!atk) return;
 
-    void* dmgFn = (void*)aml->GetSym(h, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
+    if(IsPoolPtr(atk, g_pedPool, 0x7CC, 140)) {
+        AlertGang(victim, atk, Veh(atk) != nullptr, Veh(atk));
+    } else if(IsPoolPtr(atk, g_vehPool, 0xA2C, 110)) {
+        void* drv = Drv((uint8_t*)atk);
+        if(drv && IsPoolPtr(drv, g_pedPool, 0x7CC, 140)) {
+            AlertGang(victim, drv, true, atk);
+        }
+    }
+}
 
-    if(!IsAlive || !GetPedRef || !FindActiveTaskByType || !TaskNew ||
-       !KillPedOnFootCtor || !AddTaskPrimaryMaybeInGroup || !g_timeMs || !g_pedPool || !dmgFn)
-    {
+DECL_HOOKv(DragPedOut_StartAnim, void* self, const void* ped)
+{
+    DragPedOut_StartAnim(self, ped);
+    if(!g_lastPlayer || !ped || !IsPoolPtr((void*)ped, g_pedPool, 0x7CC, 140)) return;
+    uint8_t* v = *(uint8_t**)((uint8_t*)self + 0x0C);
+    if(!v || !IsPoolPtr(v, g_vehPool, 0xA2C, 110)) return;
+    void* drv = Drv(v);
+    if(drv && drv != ped && IsPoolPtr(drv, g_pedPool, 0x7CC, 140) && IsGang(PedType(drv))) {
+        AlertGang(drv, (void*)ped, true, v);
+    }
+}
+
+DECL_HOOKv(PlayerPed_ProcessControl, void* self)
+{
+    PlayerPed_ProcessControl(self);
+    uint32_t now = *g_timeMs;
+    if(self != g_lastPlayer || now < g_prevT) {
+        g_lastPlayer = self; g_prevT = now; g_lastScan = now;
+        for(int i = 0; i < MAX_PURSUERS; ++i) g_purs[i].allyRef = 0;
         return;
     }
+    g_prevT = now;
+    if(now - g_lastScan < 600) return;
+    g_lastScan = now;
 
-    HOOKSYM(ComputeDamageResponse, h, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
+    for(int i = 0; i < MAX_PURSUERS; ++i) {
+        Pursuer& pr = g_purs[i];
+        if(!pr.allyRef) continue;
+        void* ally = GetPedH(pr.allyRef);
+        void* tgt = GetPedH(pr.targetRef);
+        if(!ally || !IsAlive(ally) || !tgt || !IsAlive(tgt) || now >= pr.endMs) {
+            pr.allyRef = 0; continue;
+        }
+        uint8_t* av = Veh(ally);
+        if(av && Drv(av) == ally && !pr.dismounted) {
+            CVector aPos, tPos; GetPos(av, &aPos); GetPos(tgt, &tPos);
+            float dx = tPos.x-aPos.x, dy = tPos.y-aPos.y;
+            if(dx*dx + dy*dy <= ENGAGE_DIST * ENGAGE_DIST) {
+                pr.dismounted = true;
+                void* lt = TaskNew(0x80); if(lt) { LeaveCarC(lt, av, 0, 0, true, false); GivePrimary(ally, lt); }
+            } else if(now - pr.orderMs >= 1600) {
+                pr.orderMs = now;
+                void* dt = TaskNew(0x90); if(dt) { DrivePtC(dt, av, &tPos, 34.0f, 0, 0, 8.0f, 2); GivePrimary(ally, dt); }
+            }
+        } else if(!av && pr.dismounted && now - pr.orderMs >= 1600) {
+            pr.orderMs = now;
+            void* kt = TaskNew(0x90); if(kt) { KillPedC(kt, tgt, -1, 0, 0, 0, 1); GivePrimary(ally, kt); }
+        }
+    }
 }
 
+#define SYM(v, t, n) if(!(v = (t)aml->GetSym(h, n))) return
+extern "C" void OnModLoad()
+{
+    void* h = aml->GetLibHandle("libGTASA.so"); if(!h) return;
+    SYM(IsAlive, Bool1_t, "_ZNK4CPed7IsAliveEv");
+    SYM(GetPedRef, GetRef_t, "_ZN6CPools9GetPedRefEP4CPed");
+    SYM(GetVehRef, GetRef_t, "_ZN6CPools13GetVehicleRefEP8CVehicle");
+    SYM(GetPedH, GetEnt_t, "_ZN6CPools6GetPedEi");
+    SYM(GetVehH, GetEnt_t, "_ZN6CPools10GetVehicleEi");
+    SYM(TaskNew, TaskNew_t, "_ZN5CTasknwEj");
+    SYM(KillPedC, KillPed_t, "_ZN25CTaskComplexKillPedOnFootC1EP4CPedijjji");
+    SYM(EnterDrvC, EnterDrv_t, "_ZN28CTaskComplexEnterCarAsDriverC1EP8CVehicle");
+    SYM(LeaveCarC, LeaveCar_t, "_ZN20CTaskComplexLeaveCarC1EP8CVehicleiibb");
+    SYM(DrivePtC, DrivePt_t, "_ZN24CTaskComplexDriveToPointC1EP8CVehicleRK7CVectorfiifi");
+    SYM(AddTask, AddTask_t, "_ZN16CPedIntelligence26AddTaskPrimaryMaybeInGroupEP5CTaskb");
+    SYM(SetTask, SetTask_t, "_ZN12CTaskManager7SetTaskEP5CTaskib");
+    SYM(g_timeMs, uint32_t*, "_ZN6CTimer22m_snTimeInMillisecondsE");
+    SYM(g_pedPool, uint8_t**, "_ZN6CPools11ms_pPedPoolE");
+    SYM(g_vehPool, uint8_t**, "_ZN6CPools15ms_pVehiclePoolE");
+    uint32_t vt = (uint32_t)aml->GetSym(h, "_ZTV11CAutomobile");
+    if(!vt) return; g_vtAuto = vt + 8;
+
+    HOOKSYM(ComputeDamageResponse, h, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
+    HOOKSYM(DragPedOut_StartAnim, h, "_ZN28CTaskSimpleCarSlowDragPedOut9StartAnimEPK4CPed");
+    HOOKSYM(PlayerPed_ProcessControl, h, "_ZN10CPlayerPed14ProcessControlEv");
+    }
