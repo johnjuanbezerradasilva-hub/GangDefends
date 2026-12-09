@@ -13,7 +13,6 @@ typedef int     (*GiveWeapon_t)(void* ped, int weaponType, uint32_t ammo, bool l
 typedef void    (*SetCurWeapon_t)(void* ped, int weaponType);
 typedef void    (*SetWeapSkill_t)(void* ped, int weaponType, int8_t skill);
 typedef void    (*RequestModel_t)(int model, int flags);
-typedef void    (*LoadModels_t)(bool onlyPriority);
 typedef void*   (*TaskNew_t)(unsigned size);
 typedef void*   (*KillPedCtor_t)(void* self, void* target, int time, uint32_t f1, uint32_t f2, uint32_t f3, int unk);
 typedef void    (*SetTask_t)(void* taskMgr, void* task, int priority, bool force);
@@ -25,14 +24,13 @@ static GiveWeapon_t   PedGiveWeapon;
 static SetCurWeapon_t PedSetCurrentWeapon;
 static SetWeapSkill_t PedSetWeaponSkill;
 static RequestModel_t StreamRequestModel;
-static LoadModels_t   StreamLoadAll;
 static TaskNew_t      TaskNew;
 static KillPedCtor_t  KillPedCtor;
 static SetTask_t      TaskMgrSetTask;
 static FindTask_t     TaskMgrFindActive;
 static uint8_t**      g_pedPool = nullptr;
 
-static bool g_modelsLoaded = false;
+static bool g_modelsRequested = false;
 static bool g_armourToggle = false;
 static bool g_dual9mmToggle = false;
 
@@ -45,12 +43,11 @@ static bool IsGangPed(void* ped)
 
 static void EnsureWeaponModels()
 {
-    if(g_modelsLoaded || !StreamRequestModel || !StreamLoadAll) return;
+    if(g_modelsRequested || !StreamRequestModel) return;
     static const int MODELS[] = { 346, 347, 348, 349, 350, 351, 352, 353, 355, 356, 357, 372 };
     for(unsigned i = 0; i < sizeof(MODELS) / sizeof(MODELS[0]); ++i)
         StreamRequestModel(MODELS[i], 2);
-    StreamLoadAll(false);
-    g_modelsLoaded = true;
+    g_modelsRequested = true;
 }
 
 static void GetGangConfig(int pedType, int* outWeap, uint8_t* outStyle)
@@ -107,7 +104,7 @@ static void AlertNearbyGang(void* victim, void* aggressor, int gangType)
         uint8_t* ally = objects + (size_t)i * 0x7CC;
         if(ally == victim || ally == aggressor) continue;
         if(*(int*)(ally + 0x59C) != gangType) continue;
-        if(*(void**)(ally + 0x590)) continue; // ignora quem esta dentro de carro
+        if(*(void**)(ally + 0x590)) continue;
         if(!PedIsAlive(ally)) continue;
 
         float ap[3];
@@ -150,7 +147,7 @@ DECL_HOOKv(CPed_ProcessControl, void* self)
         int weap = 0;
         uint8_t style = 4;
         GetGangConfig(pedType, &weap, &style);
-        *(uint8_t*)(p + 0x71C) = style; // m_nFightingStyle
+        *(uint8_t*)(p + 0x735) = style; // m_nFightingStyle
 
         if(weap > 0)
         {
@@ -180,7 +177,7 @@ DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* dmgResp, bool 
     if(!attacker) return;
 
     uint8_t etype = *(uint8_t*)((uint8_t*)attacker + 0x3A) & 7;
-    if(etype == 2) // CVehicle -> pega motorista (atropelamento)
+    if(etype == 2)
     {
         attacker = *(void**)((uint8_t*)attacker + 0x464);
         if(!attacker) return;
@@ -232,10 +229,9 @@ extern "C" void OnModLoad()
     SYM(PedIsAlive,          "_ZNK4CPed7IsAliveEv");
     SYM(PedClearWeapons,     "_ZN4CPed12ClearWeaponsEv");
     SYM(PedGiveWeapon,       "_ZN4CPed10GiveWeaponE11eWeaponTypejb");
-    SYM(PedSetCurrentWeapon, "_ZN4CPed16SetCurrentWeaponEi");
+    SYM(PedSetCurrentWeapon, "_ZN4CPed16SetCurrentWeaponE11eWeaponType");
     SYM(PedSetWeaponSkill,   "_ZN4CPed14SetWeaponSkillE11eWeaponTypea");
     SYM(StreamRequestModel,  "_ZN10CStreaming12RequestModelEii");
-    SYM(StreamLoadAll,       "_ZN10CStreaming22LoadAllRequestedModelsEb");
     SYM(TaskNew,             "_ZN5CTasknwEj");
     SYM(KillPedCtor,         "_ZN25CTaskComplexKillPedOnFootC1EP4CPedijjji");
     SYM(TaskMgrSetTask,      "_ZN12CTaskManager7SetTaskEP5CTaskib");
