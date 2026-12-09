@@ -2,9 +2,8 @@ LOCAL_PATH := $(call my-dir)
 
 include $(CLEAR_VARS)
 LOCAL_MODULE := BetterGangs
-LOCAL_SRC_FILES := main.cpp mod/amlmod.cpp
+LOCAL_SRC_FILES := main.cpp
 LOCAL_CPPFLAGS := -std=c++17 -O2 -DNDEBUG -DAML32 -fno-exceptions -fno-rtti
 LOCAL_CFLAGS += -mfloat-abi=softfp
 LOCAL_LDLIBS := -llog
 include $(BUILD_SHARED_LIBRARY)
-
